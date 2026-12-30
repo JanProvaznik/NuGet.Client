@@ -1,66 +1,49 @@
-# NuGet Static-Graph Multithreaded Restore — Parity & Benchmark Harness
+# Checks for multithreaded static-graph restore
 
-Reproducible integration test and benchmark harness validating [dotnet/msbuild#13701](https://github.com/dotnet/msbuild/issues/13701).
+Scripts used to check [NuGet/NuGet.Client#7912](https://github.com/NuGet/NuGet.Client/pull/7912).
 
-## What is included
+## Compare-WithBaseline.ps1
 
-- `Run-StaticGraphMtParityHarness.ps1` — runs **14 self-contained synthetic edge-case scenarios** + any set of **real-world solutions**, asserting:
-  - Exact canonicalized `dgspec.json` parity (and `project.assets.json` parity for offline end-to-end restore)
-  - Exit-code and diagnostic/warning parity
-  - Zero lingering MSBuild TaskHost (`/nodemode:2`) processes after exit
-  - Multi-node concurrency via binary-log replay (`NODE_IDS`)
-  - Opt-out switches, precedence, option-injection defense, single-project gating, outer `/mt` in-proc execution, missing `DOTNET_HOST_PATH`, relative binlog under MSBuild 18.12 strict CWD mode, legacy `PackageSpecFactory`, and Desktop `MSBuild.exe` (18.14 MT + 18.8 version-gated fallback)
-- `Run-StaticGraphMtBenchmarks.ps1` — interleaved paired A/B (`AB`/`BA`) benchmark reporting `min`/`median` for both `LoadProjects` (`Evaluated N project(s) in Xms`) and end-to-end wall time.
-
-## How to run
+Generates the restore graph of real solutions with two SDKs, one with and one without the change, and compares the results. The SDK with the change runs with multithreading on (3 times) and off.
 
 ```powershell
-# 1. Build Release net10.0 + net472 NuGet.Build.Tasks.Console
-dotnet build src\NuGet.Core\NuGet.Build.Tasks.Console\NuGet.Build.Tasks.Console.csproj -c Release
-
-# 2. Stage built NuGet.*.dll + NuGet.targets + NuGet.RestoreEx.targets into a local SDK copy
-#    and point -StagedSdkRoot / -Net472StageDir at the staged folders.
-
-# 3. Run parity harness (synthetic + real solutions)
-.\scripts\static-graph-mt-harness\Run-StaticGraphMtParityHarness.ps1 `
-    -StagedSdkRoot <path-to-staged-sdk> `
-    -Net472StageDir <path-to-net472-bin> `
-    -RealSolutions @("C:\repos\OrchardCore\OrchardCore.slnx", "C:\repos\roslyn\Roslyn.slnx")
-
-# 4. Run 8-round interleaved paired A/B benchmarks
-.\scripts\static-graph-mt-harness\Run-StaticGraphMtBenchmarks.ps1 `
-    -StagedSdkRoot <path-to-staged-sdk> `
-    -Rounds 8 `
-    -Solutions @("C:\repos\OrchardCore\OrchardCore.slnx", "C:\repos\roslyn\Roslyn.slnx")
+.\Compare-WithBaseline.ps1 -BaselineSdk <SDK without the change> -PatchedSdk <SDK with the change> -Solutions C:\repos\roslyn\Roslyn.slnx
 ```
 
-## Recorded Results (16-core Windows, .NET 11.0.100 SDK / MSBuild 18.12.2, VS 18.14 / 18.8)
+To prepare the SDKs, make two copies of a .NET SDK. Build `NuGet.Build.Tasks.Console` once from the `dev` branch and once with the change merged into the same commit, and copy the `NuGet.*.dll`, `NuGet.targets` and `NuGet.RestoreEx.targets` files over those in the SDKs.
 
-### Parity Matrix — 33/33 PASSED
+Last result: commit 7c070d308 of the pull request merged with `dev` at c818110d3, .NET SDK 11.0.200-preview.26630.103, Windows, 16 cores. All 19 solutions that load gave the same result as `dev`:
 
-- **4/4 real `dotnet restore /p:RestoreUseStaticGraphEvaluation=true --force -mt` full restore parity (`637 / 637` `project.assets.json` files byte-for-byte SHA256 identical, 0 TaskHosts):**
-  - `Roslyn.slnx` (`dotnet restore --force -mt`): **276 / 276** `project.assets.json` identical
-  - `sdk.slnx` (`/t:Restore /p:RestoreForce=true -mt`, staged MSBuild because `sdk/global.json` pins `.dotnet`): **253 / 253** `project.assets.json` identical
-  - `TestFx.slnx` (`dotnet restore --force -mt`): **67 / 67** `project.assets.json` identical
-  - `MSBuild.slnx` (`dotnet restore --force -mt`): **41 / 41** `project.assets.json` identical
-- **14/14 synthetic scenarios:** multi-TFM 64-build `dgspec` + `project.assets.json` parity across 16 nodes; CPM + `GlobalPackageReference` + transitive pinning; concurrent duplicate NuGet items (`60=60` warnings); non-MT inline `RoslynCodeTaskFactory` writing partial `Console.Write` noise (`16=16` warnings, exact CWD per project, 0 leaked TaskHosts); non-MT compiled task calling `IBuildEngine.BuildProjectFile`; diamond nested `<MSBuild>` graph; SDK unhappy-path `NETSdkWarning` (`8=8` warnings); concurrent target failure + cleanup; 7-case opt-out / single-project gate / precedence / option-injection matrix; outer `/mt` in-proc `RestoreTaskEx` & `GenerateRestoreGraphFileTask` (0 outer TaskHosts) with relative paths under strict CWD; missing `DOTNET_HOST_PATH` TaskHost bootstrap; relative binlog under strict mode; legacy `PackageSpecFactory`; Desktop `MSBuild.exe` 18.14 MT (`dgspec=MATCH`) + 18.8 version-gated ST fallback.
-- **15/15 real-world solutions (`GenerateRestoreGraphFile`, offline / non-mutating `dgspec.json` diff across all repos regardless of online feed availability or repo-local `global.json`):** `OrchardCore.slnx`, `Roslyn.slnx`, `sdk.slnx`, `MSBuild.slnx`, `NuGet-UnitTests.slnf`, `TestFx.slnx`, `Arcade.slnx`, `ProjectSystem.slnx`, `EFCore.slnx`, `FSharp.slnx`, `TestPlatform.slnx`, `Winforms.sln`, `Microsoft.Dotnet.Wpf.sln` [exit-code parity], `System.CommandLine.slnx`, `sourcelink.slnx` — **100% canonicalized `dgspec.json` parity and 0 lingering TaskHost processes**.
+```text
+PASS  OrchardCore.slnx: 454 builds, 5645 ms -> 2883/3220/3164 ms (off: 5330 ms)
+PASS  Roslyn.slnx: 504 builds, 6873 ms -> 4557/4404/4700 ms (off: 6836 ms)
+PASS  sdk.slnx: 333 builds, 4837 ms -> 2757/2817/2411 ms (off: 5016 ms)
+PASS  MSBuild.slnx: 104 builds, 1849 ms -> 1285/1291/1355 ms (off: 2055 ms)
+PASS  TestFx.slnx: 211 builds, 3342 ms -> 1653/1948/1572 ms (off: 2996 ms)
+PASS  ProjectSystem.slnx: 45 builds, 1057 ms -> 1030/831/959 ms (off: 1098 ms)
+PASS  Arcade.slnx: 89 builds, 2198 ms -> 1345/1303/1371 ms (off: 2068 ms)
+PASS  Mono.Cecil.sln: 10 builds, 1021 ms -> 947/927/930 ms (off: 967 ms)
+PASS  EFCore.slnx: 65 builds, 1550 ms -> 1125/1233/1071 ms (off: 1556 ms)
+PASS  FSharp.slnx: 52 builds, 1298 ms -> 865/1034/825 ms (off: 1263 ms)
+PASS  VisualFSharp.slnx: 97 builds, 1826 ms -> 1011/1389/1197 ms (off: 1479 ms)
+PASS  TestPlatform.slnx: 236 builds, 2981 ms -> 2286/2031/1650 ms (off: 2913 ms)
+PASS  Winforms.sln: 77 builds, 1878 ms -> 1259/1364/1223 ms (off: 1778 ms)
+PASS  WindowsDesktop.sln: 8 builds, 14610 ms -> 15523/14381/13922 ms (off: 14536 ms)
+PASS  System.CommandLine.slnx: 19 builds, 890 ms -> 720/778/741 ms (off: 874 ms)
+PASS  sourcelink.slnx: 74 builds, 1573 ms -> 1036/1214/1085 ms (off: 1549 ms)
+PASS  symreader.slnx: 6 builds, 941 ms -> 992/922/935 ms (off: 941 ms)
+PASS  xdt.sln: 4 builds, 664 ms -> 608/619/671 ms (off: 675 ms)
+PASS  scenario-tests.sln: 1 builds, 1114 ms -> 1048/1055/1047 ms (off: 1035 ms)
+SKIP  AspNetCore.slnx (the baseline can't load it)
+SKIP  Microsoft.Dotnet.Wpf.sln (the baseline can't load it)
+```
 
-### Paired A/B Benchmarks — Real `dotnet restore /p:RestoreUseStaticGraphEvaluation=true -mt` (6 interleaved rounds, warm no-op)
+## Run-StaticGraphMtParityHarness.ps1
 
-| Solution | Builds | LoadProjects ST min/med (ms) | LoadProjects MT min/med (ms) | LoadProjects Speedup | Wall ST min/med (ms) | Wall MT min/med (ms) | Wall Delta |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `sdk.slnx` (`/t:Restore -mt`) | 337 | 5,079 / 5,675 | **2,495 / 3,352** | **2.04x (-50.9%)** | 6,559 / 7,172 | **3,859 / 4,805** | **-41.2%** |
-| `TestFx.slnx` (`dotnet restore -mt`) | 211 | 3,073 / 3,199 | **1,579 / 1,600** | **1.95x (-48.6%)** | 4,729 / 5,019 | **3,297 / 3,328** | **-30.3%** |
-| `Roslyn.slnx` (`dotnet restore -mt`) | 504 | 7,666 / 8,275 | **5,135 / 5,871** | **1.49x (-33.0%)** | 10,189 / 11,060 | **7,385 / 8,481** | **-27.5%** |
-| `MSBuild.slnx` (`dotnet restore -mt`) | 104 | 1,803 / 2,040 | **1,160 / 1,396** | **1.55x (-35.7%)** | 3,524 / 3,692 | **2,847 / 3,083** | **-19.2%** |
+Runs small projects with edge cases (tasks that aren't multithreadable, nested builds, duplicate items, failing targets and others) and compares multithreading on and off **within the same build of NuGet**. It can't find a change that affects both, so use it in addition to `Compare-WithBaseline.ps1`.
 
-### Paired A/B Benchmarks — `GenerateRestoreGraphFile` (8 interleaved rounds, isolates static-graph evaluation + `_CollectRestoreInputs`)
+It last ran on the first commit of the pull request. Its scenario for MSBuild 18.8 no longer applies, because the pull request doesn't check the MSBuild version anymore.
 
-| Solution | Builds | LoadProjects ST min/med (ms) | LoadProjects MT min/med (ms) | LoadProjects Speedup | Wall ST min/med (ms) | Wall MT min/med (ms) | Wall Delta |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `OrchardCore.slnx` | 454 | 5,000 / 5,410 | **2,228 / 2,818** | **2.24x (-55.4%)** | 6,248 / 6,711 | **3,447 / 4,008** | **-44.8%** |
-| `Roslyn.slnx` | 504 | 5,983 / 6,287 | **3,339 / 3,466** | **1.79x (-44.2%)** | 7,263 / 7,663 | **4,602 / 4,702** | **-36.6%** |
-| `sdk.slnx` | 333 | 4,425 / 4,514 | **1,996 / 2,144** | **2.22x (-54.9%)** | 5,577 / 5,683 | **3,082 / 3,255** | **-44.7%** |
-| `TestPlatform.slnx` (vstest) | 236 | 2,751 / 3,068 | **1,644 / 1,789** | **1.67x (-40.2%)** | 3,675 / 4,061 | **2,556 / 2,768** | **-30.4%** |
-| `TestFx.slnx` | 211 | 2,728 / 2,786 | **1,301 / 1,427** | **2.10x (-52.3%)** | 3,677 / 3,730 | **2,252 / 2,364** | **-38.8%** |
+## Run-StaticGraphMtBenchmarks.ps1
+
+Measures restore with multithreading on and off, also within the same build of NuGet.
